@@ -23,8 +23,8 @@
 //                         USER CONFIGURATION
 // =====================================================================
 // --- WiFi -------------------------------------------------------------
-const char* STA_SSID = "YOUR_WIFI";          // your home WiFi name
-const char* STA_PASS = "YOUR_PASSWORD";      // your home WiFi password
+const char* STA_SSID = "SLT-Fiber-2.4G_5398";          // your home WiFi name
+const char* STA_PASS = "dark5697";      // your home WiFi password
 const uint32_t STA_TIMEOUT_MS = 12000;       // give up after this long -> start hotspot
 const char* AP_SSID  = "ESP32S3-PID";        // hotspot name (fallback)
 const char* AP_PASS  = "12345678";           // hotspot password (min 8 chars)
