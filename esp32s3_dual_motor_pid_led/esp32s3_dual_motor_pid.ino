@@ -23,8 +23,8 @@
 //                         USER CONFIGURATION
 // =====================================================================
 // --- WiFi -------------------------------------------------------------
-const char* STA_SSID = "SLT-Fiber-2.4G_5398";          // your home WiFi name
-const char* STA_PASS = "dark5697";      // your home WiFi password
+const char* STA_SSID = "YOUR_WIFI";          // your home WiFi name
+const char* STA_PASS = "YOUR_PASSWORD";      // your home WiFi password
 const uint32_t STA_TIMEOUT_MS = 12000;       // give up after this long -> start hotspot
 const char* AP_SSID  = "ESP32S3-PID";        // hotspot name (fallback)
 const char* AP_PASS  = "12345678";           // hotspot password (min 8 chars)
@@ -46,9 +46,10 @@ const uint32_t CONTROL_PERIOD_MS = 20;       // PID loop = 50 Hz
 const uint32_t WATCHDOG_MS = 3000;           // stop motors if the web page is not talking for this long (0 = disabled)
 
 // --- Status LED (onboard RGB LED of the ESP32-S3 DevKit) ---------------
-//   RED blinking  = connecting to home WiFi
-//   GREEN (20 s)  = connected to home WiFi, then LED turns off
-//   BLUE          = hotspot mode (home WiFi failed, own hotspot is running)
+//   RED blinking  = connecting to home WiFi (also if the home WiFi is lost later)
+//   GREEN (20 s)  = connected to home WiFi, or a phone/PC joined the hotspot; then
+//                   LED turns off (home WiFi) / goes back to blue blinking (hotspot)
+//   BLUE blinking = hotspot is open (home WiFi failed, own hotspot is running)
 #ifdef RGB_BUILTIN
   #define LED_PIN RGB_BUILTIN
 #else
@@ -58,13 +59,133 @@ const uint8_t  LED_LEVEL = 40;               // brightness 0..255 (onboard LED i
 const uint32_t LED_GREEN_MS = 20000;         // how long green stays on after connecting
 uint32_t ledGreenUntil = 0;
 
+bool staWasConnected = false;
 void led(bool r, bool g, bool b) {
+  static int8_t last = -1;                            // only write when the colour changes
+  int8_t code = (r ? 1 : 0) | (g ? 2 : 0) | (b ? 4 : 0);
+  if (code == last) return;
+  last = code;
   neopixelWrite(LED_PIN, r ? LED_LEVEL : 0, g ? LED_LEVEL : 0, b ? LED_LEVEL : 0);
 }
 
 // =====================================================================
 //                              DATA
 // =====================================================================
+// =====================================================================
+//               AUTO-TUNER (step-response identification)
+// =====================================================================
+// Step 1: motor runs at the test duty -> measures gain, time constant and delay.
+// Step 2: motor runs at half/75 % duty -> measures the deadband.
+// Result: PI gains (IMC / lambda tuning) + Min PWM. Kd and Kf are set to 0.
+// BEGIN_AUTOTUNE
+struct AutoTuner {
+  static const int N = 400;                         // max 8 s of samples per step (50 Hz)
+  enum { IDLE = 0, SETTLE = 1, STEP1 = 2, STEP2 = 3, DONE = 4, FAILED = 5 };
+  enum { E_NONE = 0, E_NOMOVE = 1, E_NEG = 2, E_NOSETTLE = 3, E_FIT = 4, E_ABORT = 5, E_DEADBAND = 6 };
+
+  volatile uint8_t state = IDLE;
+  volatile uint8_t err = E_NONE;
+  volatile bool startReq = false;
+  float u1 = 60;                                    // test duty % (step 1); step 2 uses half of it
+  uint8_t style = 1;                                // 0 smooth, 1 balanced, 2 fast
+  // results
+  float K = 0, tau = 0, theta = 0, u0 = 0, kp = 0, ki = 0, minPwm = 0;
+  // internals
+  float buf[N];
+  int n = 0;
+  float t = 0, stillT = 0, kss1 = 0, u2 = 0;
+  bool retried = false;
+
+  bool running() const { return state >= SETTLE && state <= STEP2; }
+  void begin() { state = SETTLE; err = E_NONE; n = 0; t = 0; stillT = 0; retried = false; }
+  void fail(uint8_t e) { state = FAILED; err = e; }
+  void abort() { if (running()) fail(E_ABORT); }
+
+  static float meanRange(const float* b, int from, int cnt) {
+    float s = 0;
+    for (int i = 0; i < cnt; i++) s += b[from + i];
+    return s / cnt;
+  }
+  // first time the response crosses `level` (linear interpolation), -1 if never
+  static float crossTime(const float* b, int cnt, float level, float dt) {
+    for (int k = 0; k < cnt; k++) {
+      if (b[k] >= level) {
+        float prev = k ? b[k - 1] : 0.0f;
+        float frac = (b[k] > prev) ? (level - prev) / (b[k] - prev) : 1.0f;
+        return (k + frac) * dt;
+      }
+    }
+    return -1;
+  }
+  // true when the last 0.5 s average equals the 0.5 s before (within ~1 %)
+  bool isSteady(float& mean) const {
+    if (n < 50) return false;
+    float m1 = meanRange(buf, n - 25, 25), m0 = meanRange(buf, n - 50, 25);
+    mean = m1;
+    return fabsf(m1 - m0) <= 0.01f * fabsf(m1) + 0.5f;
+  }
+
+  // call every control cycle; returns the raw duty % to apply (no min-PWM compensation)
+  float update(float rpm, float dt) {
+    t += dt;
+    if (state == SETTLE) {                          // wait until the motor stands still
+      if (fabsf(rpm) < 2.0f) stillT += dt; else stillT = 0;
+      if (stillT >= 0.3f || t > 4.0f) { state = STEP1; n = 0; t = 0; return u1; }
+      return 0;
+    }
+    if (state != STEP1 && state != STEP2) return 0;
+
+    float uNow = (state == STEP1) ? u1 : u2;
+    if (n < N) buf[n++] = rpm;
+    float mean = 0;
+    bool steady = isSteady(mean);
+    if (!steady) {
+      if (n < N) return uNow;                       // keep waiting
+      float m1 = meanRange(buf, N - 25, 25), m0 = meanRange(buf, N - 50, 25);
+      mean = m1;                                    // timeout: accept only if nearly settled
+      if (fabsf(m1 - m0) > 0.05f * fabsf(m1) + 0.5f) { fail(E_NOSETTLE); return 0; }
+    }
+
+    if (state == STEP1) {
+      kss1 = mean;
+      if (kss1 < -3.0f) { fail(E_NEG); return 0; }
+      if (kss1 < 3.0f)  { fail(E_NOMOVE); return 0; }
+      float t28 = crossTime(buf, n, 0.283f * kss1, dt);
+      float t63 = crossTime(buf, n, 0.632f * kss1, dt);
+      if (t28 < 0 || t63 <= t28) { fail(E_FIT); return 0; }
+      tau = 1.5f * (t63 - t28);                     // two-point (28.3 % / 63.2 %) FOPDT fit
+      theta = t63 - tau;
+      if (tau < 2 * dt) tau = 2 * dt;
+      if (theta < dt) theta = dt;
+      state = STEP2; n = 0; t = 0; u2 = 0.5f * u1;
+      return u2;
+    }
+
+    // ---- STEP2 finished: deadband + gain, then compute PI ----
+    float kss2 = mean;
+    if (kss2 < 3.0f && !retried) {                  // stalled inside the deadband -> try a higher duty
+      retried = true; u2 = 0.75f * u1; n = 0; t = 0;
+      return u2;
+    }
+    float slope = (kss1 - kss2) / (u1 - u2);        // RPM per % duty
+    if (kss2 < 3.0f || slope <= 0) { fail(E_DEADBAND); return 0; }   // test duty too close to the deadband
+    u0 = u1 - kss1 / slope;
+    u0 = fminf(fmaxf(u0, 0.0f), 60.0f);
+    K = slope;
+    minPwm = 0.9f * u0;                             // slightly below the real deadband
+    float Ka = K * (100.0f - minPwm) / 100.0f;      // gain seen by the PID (after min-PWM mapping)
+    static const float F[3] = {1.5f, 0.6f, 0.3f};   // closed-loop time = F * tau ...
+    static const float G[3] = {3.0f, 2.0f, 1.5f};   // ... but never faster than G * delay
+    int s = style > 2 ? 2 : style;
+    float lam = fmaxf(F[s] * tau, G[s] * theta);
+    kp = tau / (Ka * (lam + theta));                // IMC / lambda tuning for PI
+    ki = kp / tau;
+    state = DONE;
+    return 0;
+  }
+};
+// END_AUTOTUNE
+
 struct Motor {
   // ---- tunable parameters ----
   float kp = 0.5f, ki = 2.0f, kd = 0.0f, kf = 0.0f;  // PID + feed-forward (% per RPM)
@@ -74,13 +195,17 @@ struct Motor {
   float minPwm = 0;                                  // % needed to just start the motor (deadband)
   float filt = 0.3f;                                 // speed filter 0.01..1 (1 = no filter)
   float ppr = 7;                                     // encoder pulses per channel per MOTOR rev
-  float gear = 100;                                  // gearbox ratio (N20: 10, 30, 50, 100, 150 ...)
-  uint8_t mode = 0;                                  // 0 = off, 1 = PID speed, 2 = manual PWM
+  float gear = 51.1f;                                // gearbox ratio. Measured: 28619 counts / 20 turns = 1431 counts/rev = 7*4*51.1
+  uint8_t mode = 0;                                  // 0 = off, 1 = PID speed, 2 = manual PWM, 3 = auto-tune running
   bool invMotor = false;                             // flip motor direction
   bool invEnc = false;                               // flip encoder direction
+  // ---- wave test (setpoint generator) ----
+  float wType = 1, wLo = 0, wHi = 100, wPer = 4;     // 1 square 2 sine 3 triangle 4 sawtooth 5 chirp 6 random 7 staircase
+  bool waveOn = false; float waveT = 0, waveRand = 0; int waveBucket = -1;
   // ---- state ----
   float rpm = 0, out = 0, integ = 0, prevRpm = 0, err = 0;
   int32_t lastCount = 0;
+  AutoTuner at;
 };
 Motor M[2];
 
@@ -97,6 +222,10 @@ const Field FIELDS[] = {
   {"filt",      &Motor::filt,      0.01f,  1,     true},
   {"ppr",       &Motor::ppr,       0.1f,   10000, true},
   {"gear",      &Motor::gear,      0.1f,   10000, true},
+  {"wType",     &Motor::wType,     1,      7,     false},
+  {"wLo",       &Motor::wLo,      -20000,  20000, false},
+  {"wHi",       &Motor::wHi,      -20000,  20000, false},
+  {"wPer",      &Motor::wPer,      0.2f,   600,   false},
 };
 const int NFIELDS = sizeof(FIELDS) / sizeof(FIELDS[0]);
 
@@ -145,7 +274,7 @@ void pwmWrite(int i, uint32_t duty) {
 #endif
 }
 
-void applyMotor(int i, float outPct) {
+void applyMotor(int i, float outPct, bool useMinPwm = true) {
   Motor& m = M[i];
   float a = fabsf(outPct);
   if (a < 0.05f) {                                   // stop (coast)
@@ -154,7 +283,7 @@ void applyMotor(int i, float outPct) {
     pwmWrite(i, 0);
     return;
   }
-  if (m.minPwm > 0) a = m.minPwm + (100.0f - m.minPwm) * a / 100.0f;
+  if (useMinPwm && m.minPwm > 0) a = m.minPwm + (100.0f - m.minPwm) * a / 100.0f;
   bool fwd = outPct > 0;
   if (m.invMotor) fwd = !fwd;
   digitalWrite(PIN_IN1[i], fwd ? HIGH : LOW);
@@ -166,6 +295,37 @@ void applyMotor(int i, float outPct) {
 // =====================================================================
 //                          CONTROL TASK
 // =====================================================================
+// Setpoint generator for the wave tests (runs in the control task, so it is perfectly smooth)
+float waveValue(Motor& m, float dt) {
+  m.waveT += dt;
+  float lo = m.wLo, hi = m.wHi, per = m.wPer;
+  float mid = 0.5f * (lo + hi), amp = 0.5f * (hi - lo);
+  float ph = fmodf(m.waveT, per) / per;                // 0..1 inside one period
+  const float TWO_PI_F = 6.2831853f;
+  switch ((int)m.wType) {
+    case 1: return ph < 0.5f ? hi : lo;                                              // square
+    case 2: return mid - amp * cosf(TWO_PI_F * ph);                                  // sine (starts at low)
+    case 3: return ph < 0.5f ? lo + (hi - lo) * 2 * ph : hi - (hi - lo) * 2 * (ph - 0.5f);  // triangle
+    case 4: return lo + (hi - lo) * ph;                                              // sawtooth
+    case 5: {                                                                        // chirp 0.2 -> 3 Hz over `per` seconds
+      const float f0 = 0.2f, f1 = 3.0f;
+      float t = fmodf(m.waveT, per);
+      return mid - amp * cosf(TWO_PI_F * (f0 * t + 0.5f * (f1 - f0) * t * t / per));
+    }
+    case 6: {                                                                        // random level every `per` seconds
+      int b = (int)(m.waveT / per);
+      if (b != m.waveBucket) { m.waveBucket = b; m.waveRand = lo + (hi - lo) * ((float)random(0, 10001) / 10000.0f); }
+      return m.waveRand;
+    }
+    case 7: {                                                                        // staircase up and down, 5 levels
+      int idx = (int)(ph * 10); if (idx > 9) idx = 9;
+      int level = idx < 5 ? idx : 9 - idx;
+      return lo + (hi - lo) * level / 4.0f;
+    }
+  }
+  return lo;
+}
+
 void controlTask(void*) {
   TickType_t last = xTaskGetTickCount();
   uint32_t lastUs = micros();
@@ -195,10 +355,26 @@ void controlTask(void*) {
       if (m.invEnc) raw = -raw;
       m.rpm += m.filt * (raw - m.rpm);
 
+      // --- auto-tune start / abort handling ---
+      if (m.at.startReq) { m.at.startReq = false; m.at.begin(); m.mode = 3; m.integ = 0; }
+      if (m.mode != 3 && m.at.running()) m.at.abort();   // STOP pressed, mode changed or watchdog
+      if (m.mode != 1) m.waveOn = false;                 // waves only run in PID mode
+
       // --- controller ---
       float out = 0;
+      bool useMin = true;
       float lim = m.outLimit;
-      if (m.mode == 1) {
+      if (m.mode == 3) {                               // auto-tune: raw duty, no limits
+        if (m.at.running()) { out = m.at.update(m.rpm, dt); useMin = false; }
+        if (!m.at.running()) {                         // finished or failed -> motor off
+          if (m.at.state == AutoTuner::DONE) {
+            m.kp = m.at.kp; m.ki = m.at.ki; m.kd = 0; m.kf = 0; m.minPwm = m.at.minPwm;
+          }
+          m.mode = 0; out = 0; useMin = true;
+        }
+        m.integ = 0;
+      } else if (m.mode == 1) {
+        if (m.waveOn) m.sp = waveValue(m, dt);
         float err = m.sp - m.rpm;
         m.err = err;
         m.integ += m.ki * err * dt;
@@ -214,7 +390,7 @@ void controlTask(void*) {
       }
       m.prevRpm = m.rpm;
       m.out = out;
-      applyMotor(i, out);
+      applyMotor(i, out, useMin);
 
       s.rpm[i] = m.rpm;
       s.sp[i]  = (m.mode == 1) ? m.sp : 0;
@@ -306,6 +482,9 @@ details{margin-top:10px;background:#0f141b;border-radius:8px;padding:8px 10px}
 summary{cursor:pointer;color:var(--mut)}
 .chk{display:flex;gap:6px;align-items:center;margin-top:8px}
 #toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#263241;padding:8px 16px;border-radius:8px;display:none;border:1px solid var(--bd)}
+.elw{position:relative;margin-top:6px}
+.elw::after{content:'';position:absolute;left:50%;top:50%;width:2px;height:14px;margin-left:-1px;transform:translateY(-50%);background:#6b7c8f;pointer-events:none;border-radius:1px}
+input.el{position:relative;z-index:1;touch-action:none;background:transparent;margin:0;height:22px;padding:0}
 @media(max-width:520px){.live{grid-template-columns:repeat(3,1fr)}.grid{grid-template-columns:repeat(2,1fr)}}
 </style></head><body>
 <header>
@@ -336,7 +515,7 @@ const PID=[['kp','Kp',0.01],['ki','Ki',0.01],['kd','Kd',0.001],['kf','Kf (feed-f
 const SET=[['filt','Speed filter 0.01-1',0.05],['outLimit','Output limit %',1],['minPwm','Min PWM % (deadband)',1],['ppr','Encoder PPR (per channel)',1],['gear','Gear ratio',1]];
 const hist=[[],[]];
 let since=0,paused=false,winMs=10000,busy=false,wasOnline=false;
-const sq=[null,null];
+const waveRun=[false,false],waveT0=[0,0];
 
 function card(i){
   return `<section class="card">
@@ -361,14 +540,22 @@ function card(i){
   <div class="row"><label>Manual</label>
     <input type="range" id="manualPwm${i}" min="-100" max="100" step="1" value="0" oninput="mp(${i},this.value,false)" onchange="mp(${i},this.value,true)">
     <span id="mpv${i}" style="width:48px;text-align:right">0</span><span class="mut">%</span></div>
-  <div class="grid">${PID.map(f=>`<div><label>${f[1]}</label><input type="number" id="${f[0]}${i}" step="${f[2]}" min="0" onchange="send(${i},'${f[0]}',this.value)"></div>`).join('')}</div>
-  <details><summary>Step / square-wave test</summary>
+  <div class="grid">${PID.map(f=>`<div><label>${f[1]}</label><input type="number" id="${f[0]}${i}" step="${f[2]}" min="0" onchange="send(${i},'${f[0]}',this.value)"><div class="elw"><input type="range" class="el" id="el_${f[0]}${i}" min="-1000" max="1000" step="1" value="0"></div></div>`).join('')}</div>
+  <div class="mut" style="font-size:11px;margin-top:4px">Elastic sliders: drag right = increase, left = decrease. Further and longer = faster. Release = springs back to 0 and the value stays.</div>
+  <div class="row"><label>Auto-tune</label>
+    <input type="number" id="atpwm${i}" value="60" min="30" max="100" step="5" style="width:70px" title="Test PWM %">
+    <select id="atstyle${i}" style="width:auto"><option value="0">Smooth</option><option value="1" selected>Balanced</option><option value="2">Fast</option></select>
+    <button id="atb${i}" onclick="atStart(${i})">Start</button></div>
+  <div class="mut" id="atmsg${i}" style="font-size:12px">Spins the motor for up to ~20 s at the test PWM % (use 50-70). Keep it free to spin.</div>
+  <details><summary>Wave test (automatic setpoint)</summary>
     <div class="grid2">
-      <div><label>Low RPM</label><input type="number" id="sqlo${i}" value="0"></div>
-      <div><label>High RPM</label><input type="number" id="sqhi${i}" value="100"></div>
-      <div><label>Period (s)</label><input type="number" id="sqper${i}" value="4" min="0.5" step="0.5"></div>
+      <div><label>Wave</label><select id="wType${i}" onchange="send(${i},'wType',this.value)"><option value="1">Square</option><option value="2">Sine</option><option value="3">Triangle</option><option value="4">Sawtooth</option><option value="5">Chirp (sweep)</option><option value="6">Random steps</option><option value="7">Staircase</option></select></div>
+      <div><label>Low RPM</label><input type="number" id="wLo${i}" value="0" onchange="send(${i},'wLo',this.value)"></div>
+      <div><label>High RPM</label><input type="number" id="wHi${i}" value="100" onchange="send(${i},'wHi',this.value)"></div>
+      <div><label>Period (s)</label><input type="number" id="wPer${i}" value="4" min="0.2" step="0.5" onchange="send(${i},'wPer',this.value)"></div>
     </div>
-    <div class="row"><button id="sqb${i}" onclick="sqToggle(${i})">Start test</button></div>
+    <div class="row"><button id="sqb${i}" onclick="waveToggle(${i})">Start wave</button></div>
+    <div class="mut" style="font-size:11px">Period = one full cycle. Chirp: sweep time (0.2 to 3 Hz). Random: time between levels. Staircase: one up-and-down run. Changes apply live.</div>
   </details>
   <details><summary>Motor / encoder settings</summary>
     <div class="grid2">${SET.map(f=>`<div><label>${f[1]}</label><input type="number" id="${f[0]}${i}" step="${f[2]}" onchange="send(${i},'${f[0]}',this.value)"></div>`).join('')}</div>
@@ -391,13 +578,64 @@ function showMode(i,m){for(let k=0;k<3;k++)$(`md${i}_${k}`).classList.toggle('on
 function setMode(i,m){if(m!==1)sqStop(i);send(i,'mode',m);showMode(i,m);}
 function setSmax(v){v=Math.max(1,+v||300);for(let i=0;i<2;i++){$('sps'+i).min=-v;$('sps'+i).max=v;}}
 
-function sqStop(i){if(sq[i]){clearInterval(sq[i]);sq[i]=null;}$('sqb'+i).textContent='Start test';}
-function sqToggle(i){
-  if(sq[i]){sqStop(i);return;}
-  const lo=+$('sqlo'+i).value,hi=+$('sqhi'+i).value,half=Math.max(0.25,+$('sqper'+i).value/2)*1000;
-  let up=true;setMode(i,1);
-  const step=()=>{setSp(i,up?hi:lo);up=!up;};
-  step();sq[i]=setInterval(step,half);$('sqb'+i).textContent='Stop test';
+function setWaveBtn(i,on){const b=$('sqb'+i);b.textContent=on?'Stop wave':'Start wave';b.classList.toggle('on',on);}
+function sqStop(i){
+  if(!waveRun[i])return Promise.resolve();
+  waveRun[i]=false;setWaveBtn(i,false);
+  return fetch(`/set?m=${i}&k=waveOn&v=0`,{cache:'no-store'}).catch(()=>{});
+}
+async function waveToggle(i){
+  if(waveRun[i]){await sqStop(i);setSp(i,0);return;}
+  for(const k of ['wType','wLo','wHi','wPer'])await fetch(`/set?m=${i}&k=${k}&v=${encodeURIComponent($(k+i).value)}`,{cache:'no-store'}).catch(()=>{});
+  await fetch(`/set?m=${i}&k=waveOn&v=1`,{cache:'no-store'}).catch(()=>{});
+  waveRun[i]=true;waveT0[i]=performance.now();setWaveBtn(i,true);showMode(i,1);
+}
+// Elastic slider: displacement = speed of change (quadratic), speed also grows the longer you hold; springs back to 0 on release
+function elastic(i,k,step,prec){
+  const sl=$(`el_${k}${i}`),inp=$(k+i);
+  let down=false,ret=false,raf=0,last=0,hold=0,lastSign=0,lastSend=0,vel=0;
+  const loop=ts=>{
+    if(!last)last=ts;
+    const dt=Math.min(0.05,(ts-last)/1000);last=ts;
+    if(down){
+      const x=sl.value/1000,ax=Math.abs(x),sg=Math.sign(x);
+      if(sg!==lastSign){hold=0;lastSign=sg;}
+      if(ax>0.15)hold+=dt;else if(ax<0.05)hold=0;
+      const acc=1+0.7*Math.min(hold,3);
+      const v=parseFloat(inp.value)||0;
+      const nv=Math.max(0,v+sg*ax*ax*(step*30+0.8*Math.abs(v))*acc*dt);
+      if(nv!==v){inp.value=nv.toFixed(prec);if(ts-lastSend>60){send(i,k,inp.value);lastSend=ts;}}
+    }else if(ret){
+      let x=sl.value/1000;
+      vel+=(-180*x-18*vel)*dt;x+=vel*dt;sl.value=Math.round(x*1000);
+      if(Math.abs(x)<0.005&&Math.abs(vel)<0.05){sl.value=0;ret=false;}
+    }
+    if(down||ret)raf=requestAnimationFrame(loop);else{raf=0;last=0;}
+  };
+  sl.addEventListener('pointerdown',()=>{down=true;ret=false;hold=0;lastSign=0;last=0;if(!raf)raf=requestAnimationFrame(loop);});
+  const up=()=>{if(!down)return;down=false;send(i,k,inp.value);ret=true;vel=0;last=0;if(!raf)raf=requestAnimationFrame(loop);};
+  window.addEventListener('pointerup',up);window.addEventListener('pointercancel',up);
+}
+const atTimer=[null,null];
+const AT_PH=['','Settling...','Step 1/2: measuring response...','Step 2/2: measuring deadband...'];
+const AT_ERR={1:'Failed: motor did not move. Check wiring, encoder, PPR/gear, or raise the test PWM.',2:'Failed: speed was negative. Tick "Invert encoder" and retry.',3:'Failed: speed never settled. Check the encoder or try a higher test PWM.',4:'Failed: could not fit the response. Retry.',5:'Cancelled.',6:'Failed: test PWM is too close to the motor deadband. Raise the test PWM (e.g. 60-80).'};
+function atStart(i){
+  if(atTimer[i]){send(i,'mode',0);return;}
+  sqStop(i);
+  fetch(`/api/autotune?m=${i}&pwm=${$('atpwm'+i).value}&style=${$('atstyle'+i).value}`,{cache:'no-store'})
+   .then(r=>{if(!r.ok)throw 0;$('atb'+i).textContent='Cancel';$('atmsg'+i).textContent='Starting...';atTimer[i]=setInterval(()=>atPoll(i),400);})
+   .catch(()=>{$('atmsg'+i).textContent='Could not start (already running?)';});
+}
+async function atPoll(i){
+  try{
+    const d=await (await fetch('/api/tune?m='+i,{cache:'no-store'})).json();
+    if(d.st>=1&&d.st<=3){$('atmsg'+i).textContent=AT_PH[d.st];return;}
+    clearInterval(atTimer[i]);atTimer[i]=null;$('atb'+i).textContent='Start';
+    if(d.st===4){
+      $('atmsg'+i).textContent=`Done. Plant: gain ${d.K.toFixed(2)} RPM/%, time constant ${(d.tau*1000).toFixed(0)} ms, delay ${(d.theta*1000).toFixed(0)} ms, deadband ${d.u0.toFixed(1)} %. Applied: Kp ${d.kp.toFixed(3)}, Ki ${d.ki.toFixed(3)}, Kd 0, Kf 0, Min PWM ${d.minPwm.toFixed(1)}. Verify with the square-wave test, then Save to flash.`;
+    }else $('atmsg'+i).textContent=AT_ERR[d.err]||'Auto-tune stopped.';
+    loadParams();
+  }catch(e){}
 }
 function stopAll(){sqStop(0);sqStop(1);fetch('/api/stop',{cache:'no-store'}).then(()=>{showMode(0,0);showMode(1,0);toast('Stopped');}).catch(()=>{});}
 function act(u){fetch(u,{cache:'no-store'}).then(r=>r.text()).then(toast).catch(()=>toast('Failed'));}
@@ -414,6 +652,7 @@ function fill(p){
   p.m.forEach((m,i)=>{
     for(const k in m){const el=$(k+i);if(!el||el===document.activeElement)continue;if(el.type==='checkbox')el.checked=!!m[k];else el.value=m[k];}
     $('sps'+i).value=$('sp'+i).value;$('mpv'+i).textContent=$('manualPwm'+i).value;showMode(i,m.mode);
+    if(m.waveOn&&!waveRun[i]){waveRun[i]=true;waveT0[i]=performance.now();setWaveBtn(i,true);}
   });
 }
 function loadParams(){fetch('/api/params',{cache:'no-store'}).then(r=>r.json()).then(fill).catch(()=>{});}
@@ -431,6 +670,7 @@ async function poll(){
       if(p){$('lsp'+i).textContent=p.sp.toFixed(1);$('lrpm'+i).textContent=p.rpm.toFixed(1);$('lerr'+i).textContent=(p.sp-p.rpm).toFixed(1);$('lout'+i).textContent=p.out.toFixed(1);}
       $('lcnt'+i).textContent=d.cnt[i];
       if(document.activeElement.tagName!=='BUTTON')showMode(i,d.md[i]);
+      if(waveRun[i]&&d.md[i]!==1&&performance.now()-waveT0[i]>1500)sqStop(i);
     }
   }catch(e){online(false);}
   busy=false;
@@ -478,6 +718,7 @@ function render(){
   }
 }
 $('main').innerHTML=card(0)+card(1);
+for(let i=0;i<2;i++)PID.forEach(f=>elastic(i,f[0],f[2],f[0]==='kd'?4:3));
 loadParams();setInterval(poll,100);setInterval(render,50);
 </script></body></html>)rawliteral";
 
@@ -525,14 +766,14 @@ void handleData() {
 
 void handleParams() {
   touch();
-  static char buf[2048];
+  static char buf[3072];
   int n = 0;
 #define APPEND(...) do { if (n < (int)sizeof(buf) - 1) { n += snprintf(buf + n, sizeof(buf) - n, __VA_ARGS__); if (n > (int)sizeof(buf) - 1) n = sizeof(buf) - 1; } } while (0)
   APPEND("{\"ip\":\"%s\",\"net\":\"%s\",\"m\":[", ipStr.c_str(), netMode);
   for (int i = 0; i < 2; i++) {
     APPEND("%s{", i ? "," : "");
     for (int f = 0; f < NFIELDS; f++) APPEND("\"%s\":%.5g,", FIELDS[f].name, (double)(M[i].*(FIELDS[f].p)));
-    APPEND("\"mode\":%d,\"invMotor\":%d,\"invEnc\":%d}", M[i].mode, M[i].invMotor ? 1 : 0, M[i].invEnc ? 1 : 0);
+    APPEND("\"mode\":%d,\"invMotor\":%d,\"invEnc\":%d,\"waveOn\":%d}", M[i].mode, M[i].invMotor ? 1 : 0, M[i].invEnc ? 1 : 0, M[i].waveOn ? 1 : 0);
   }
   APPEND("]}");
   server.sendHeader("Cache-Control", "no-store");
@@ -549,6 +790,14 @@ bool setParam(int i, const String& k, float v) {
   }
   if (k == "invMotor") { m.invMotor = v > 0.5f; return true; }
   if (k == "invEnc")   { m.invEnc = v > 0.5f; return true; }
+  if (k == "waveOn") {
+    if (v > 0.5f) {
+      if (m.mode == 3) return false;                   // not during auto-tune
+      if (m.mode != 1) { m.integ = 0; m.prevRpm = m.rpm; m.mode = 1; }
+      m.waveT = 0; m.waveBucket = -1; m.waveOn = true;
+    } else m.waveOn = false;
+    return true;
+  }
   for (int f = 0; f < NFIELDS; f++) {
     if (k == FIELDS[f].name) {
       m.*(FIELDS[f].p) = constrain(v, FIELDS[f].lo, FIELDS[f].hi);
@@ -564,7 +813,7 @@ void handleSet() {
   int i = server.arg("m").toInt();
   if (i < 0 || i > 1) { server.send(400, "text/plain", "bad motor"); return; }
   float v = server.arg("v").toFloat();
-  if (!isfinite(v)) { server.send(400, "text/plain", "bad value"); return; }
+  if (v != v || fabsf(v) > 1e9f) { server.send(400, "text/plain", "bad value"); return; }
   bool ok = setParam(i, server.arg("k"), v);
   server.send(ok ? 200 : 400, "text/plain", ok ? "ok" : "unknown param");
 }
@@ -584,6 +833,31 @@ void handleZero() {
   zeroOff[0] = encCount[0];
   zeroOff[1] = encCount[1];
   server.send(200, "text/plain", "Encoders zeroed");
+}
+
+void handleAutotune() {
+  touch();
+  int i = server.arg("m").toInt();
+  if (i < 0 || i > 1) { server.send(400, "text/plain", "bad motor"); return; }
+  Motor& m = M[i];
+  if (m.mode == 3 || m.at.startReq || m.at.running()) { server.send(409, "text/plain", "already running"); return; }
+  m.at.u1 = constrain(server.arg("pwm").toFloat(), 30.0f, 100.0f);
+  m.at.style = (uint8_t)constrain(server.arg("style").toInt(), 0, 2);
+  m.at.startReq = true;                                // control task starts it
+  server.send(200, "text/plain", "started");
+}
+
+void handleTune() {
+  touch();
+  int i = server.arg("m").toInt();
+  if (i < 0 || i > 1) { server.send(400, "text/plain", "bad motor"); return; }
+  Motor& m = M[i];
+  char buf[256];
+  snprintf(buf, sizeof buf,
+           "{\"st\":%d,\"err\":%d,\"K\":%.4g,\"tau\":%.4g,\"theta\":%.4g,\"u0\":%.4g,\"kp\":%.4g,\"ki\":%.4g,\"minPwm\":%.4g}",
+           m.at.startReq ? 1 : (int)m.at.state, (int)m.at.err, m.at.K, m.at.tau, m.at.theta, m.at.u0, m.at.kp, m.at.ki, m.at.minPwm);
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "application/json", buf);
 }
 
 // =====================================================================
@@ -611,11 +885,12 @@ void startWiFi() {
     netMode = "STA";
     ipStr = WiFi.localIP().toString();
     WiFi.setAutoReconnect(true);
-    led(false, true, false);                           // green for 20 s (turned off in loop())
+    led(false, true, false);                           // green for 20 s (handled in ledService())
     ledGreenUntil = millis() + LED_GREEN_MS;
+    staWasConnected = true;
   } else {
     Serial.println("Home WiFi not available -> starting hotspot");
-    led(false, false, true);                           // blue while hotspot starts and stays on
+    led(false, false, true);                           // blue (then blinking, see ledService())
     WiFi.disconnect(true);
     WiFi.mode(WIFI_AP);
     WiFi.softAP(AP_SSID, AP_PASS);
@@ -659,17 +934,40 @@ void setup() {
   server.on("/api/stop", handleStop);
   server.on("/api/save", handleSave);
   server.on("/api/zero", handleZero);
+  server.on("/api/autotune", handleAutotune);
+  server.on("/api/tune", handleTune);
   server.onNotFound([]() { server.send(404, "text/plain", "not found"); });
   server.begin();
 
   xTaskCreatePinnedToCore(controlTask, "pid", 4096, NULL, 5, NULL, 1);
 }
 
-void loop() {
-  if (ledGreenUntil && (int32_t)(millis() - ledGreenUntil) >= 0) {   // 20 s green finished
-    led(false, false, false);
-    ledGreenUntil = 0;
+// Non-blocking status LED, called from loop()
+void ledService() {
+  uint32_t now = millis();
+  bool isAP = (netMode[0] == 'A');
+  if (isAP) {
+    static int lastSta = 0;
+    int c = WiFi.softAPgetStationNum();
+    if (c > lastSta) ledGreenUntil = now + LED_GREEN_MS;        // someone joined the hotspot
+    lastSta = c;
+  } else {
+    bool conn = (WiFi.status() == WL_CONNECTED);
+    if (conn && !staWasConnected) ledGreenUntil = now + LED_GREEN_MS;   // (re)connected
+    staWasConnected = conn;
   }
+  if (ledGreenUntil) {
+    if ((int32_t)(now - ledGreenUntil) >= 0) ledGreenUntil = 0;
+    else { led(false, true, false); return; }                   // green phase
+  }
+  bool on = ((now / 500) % 2) == 0;
+  if (isAP) led(false, false, on);                              // blue blinking = hotspot open
+  else if (!staWasConnected) led(on, false, false);             // red blinking = WiFi lost
+  else led(false, false, false);
+}
+
+void loop() {
+  ledService();
   server.handleClient();
   delay(1);
 }
