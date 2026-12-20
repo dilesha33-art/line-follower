@@ -23,8 +23,8 @@
 //                         USER CONFIGURATION
 // =====================================================================
 // --- WiFi -------------------------------------------------------------
-const char* STA_SSID = "YOUR_WIFI";          // your home WiFi name
-const char* STA_PASS = "YOUR_PASSWORD";      // your home WiFi password
+const char* STA_SSID = "SLT-Fiber-2.4G_5398";          // your home WiFi name
+const char* STA_PASS = "dark5697";      // your home WiFi password
 const uint32_t STA_TIMEOUT_MS = 12000;       // give up after this long -> start hotspot
 const char* AP_SSID  = "ESP32S3-PID";        // hotspot name (fallback)
 const char* AP_PASS  = "12345678";           // hotspot password (min 8 chars)
@@ -274,7 +274,7 @@ void pwmWrite(int i, uint32_t duty) {
 #endif
 }
 
-void applyMotor(int i, float outPct, bool useMinPwm = true) {
+void applyMotor(int i, float outPct, bool useMinPwm) {
   Motor& m = M[i];
   float a = fabsf(outPct);
   if (a < 0.05f) {                                   // stop (coast)
@@ -296,7 +296,8 @@ void applyMotor(int i, float outPct, bool useMinPwm = true) {
 //                          CONTROL TASK
 // =====================================================================
 // Setpoint generator for the wave tests (runs in the control task, so it is perfectly smooth)
-float waveValue(Motor& m, float dt) {
+float waveValue(int i, float dt) {           // takes the motor INDEX (Arduino auto-prototypes can't see struct types)
+  Motor& m = M[i];
   m.waveT += dt;
   float lo = m.wLo, hi = m.wHi, per = m.wPer;
   float mid = 0.5f * (lo + hi), amp = 0.5f * (hi - lo);
@@ -374,7 +375,7 @@ void controlTask(void*) {
         }
         m.integ = 0;
       } else if (m.mode == 1) {
-        if (m.waveOn) m.sp = waveValue(m, dt);
+        if (m.waveOn) m.sp = waveValue(i, dt);
         float err = m.sp - m.rpm;
         m.err = err;
         m.integ += m.ki * err * dt;
