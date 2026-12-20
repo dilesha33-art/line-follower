@@ -5,8 +5,11 @@
   - Tries your home WiFi first; if that fails it starts its own hotspot.
   - Open the page:   http://<ip shown in Serial Monitor>   or   http://esp32-pid.local
                      Hotspot mode:  WiFi "ESP32S3-PID" / pass "12345678"  ->  http://192.168.4.1
-  - PID loop runs in its own FreeRTOS task (50 Hz) so the web server never disturbs it.
+  - PID loop runs in its own FreeRTOS task (100 Hz) so the web server never disturbs it.
   - Speed unit = RPM of the OUTPUT shaft, motor output = -100..+100 %.
+  - Speed is measured from the exact time of every encoder edge (smooth even at very low speed).
+  - The only encoder setting is  COUNTS PER OUTPUT REVOLUTION  (x4 counts). Use the built-in
+    calibration: press Zero encoders, turn the shaft N turns by hand, press Calculate.
 
   Arduino IDE board settings:
      Board: "ESP32S3 Dev Module"     USB CDC On Boot: "Enabled" (for Serial Monitor)
@@ -18,6 +21,7 @@
 #include <Preferences.h>
 #include "soc/soc.h"
 #include "soc/gpio_reg.h"
+#include "esp_timer.h"
 
 // =====================================================================
 //                         USER CONFIGURATION
@@ -41,8 +45,9 @@ static int PIN_ENC_B[2] = {10, 12};          // M1 B, M2 B
 
 // --- Control ----------------------------------------------------------
 const uint32_t PWM_FREQ   = 20000;           // 20 kHz = silent
-const uint8_t  PWM_BITS   = 10;              // 0..1023
-const uint32_t CONTROL_PERIOD_MS = 20;       // PID loop = 50 Hz
+const uint8_t  PWM_BITS   = 11;              // 0..2047
+const uint32_t CONTROL_PERIOD_MS = 10;       // PID loop = 100 Hz
+const uint8_t  LOG_DIV    = 2;               // the graph gets every 2nd sample (50 Hz)
 const uint32_t WATCHDOG_MS = 3000;           // stop motors if the web page is not talking for this long (0 = disabled)
 
 // --- Status LED (onboard RGB LED of the ESP32-S3 DevKit) ---------------
@@ -74,113 +79,194 @@ void led(bool r, bool g, bool b) {
 // =====================================================================
 //               AUTO-TUNER (step-response identification)
 // =====================================================================
-// Step 1: motor runs at the test duty -> measures gain, time constant and delay.
-// Step 2: motor runs at half/75 % duty -> measures the deadband.
-// Result: PI gains (IMC / lambda tuning) + Min PWM. Kd and Kf are set to 0.
+// Steps 1-3: the motor runs at 100 %, 75 % and 50 % of the test duty.
+//   Step 1 gives the dynamics (time constant, delay) from the EXACT position curve (moment matching),
+//   the three settled speeds give gain and deadband (least-squares line).
+// Gains: SIMC / lambda tuning for a PI controller; the speed-filter lag is included in the delay.
+// Verification: a closed-loop step with the new gains; if it overshoots, the gains are softened and
+//   tested again (max 2 times). Kd and Kf are set to 0.
 // BEGIN_AUTOTUNE
 struct AutoTuner {
-  static const int N = 400;                         // max 8 s of samples per step (50 Hz)
-  enum { IDLE = 0, SETTLE = 1, STEP1 = 2, STEP2 = 3, DONE = 4, FAILED = 5 };
-  enum { E_NONE = 0, E_NOMOVE = 1, E_NEG = 2, E_NOSETTLE = 3, E_FIT = 4, E_ABORT = 5, E_DEADBAND = 6 };
+  static const int N   = 8000 / CONTROL_PERIOD_MS;      // max samples per step (8 s)
+  static const int WIN = 500 / CONTROL_PERIOD_MS;       // 0.5 s averaging window
+  enum { IDLE = 0, SETTLE, STEP_A, LEVEL_B, LEVEL_C, VERIFY, DONE, FAILED };
+  enum { E_NONE = 0, E_NOMOVE, E_NEG, E_NOSETTLE, E_FIT, E_ABORT, E_DEADBAND };
 
-  volatile uint8_t state = IDLE;
+  volatile uint8_t phase = IDLE;
   volatile uint8_t err = E_NONE;
+  volatile uint8_t pass = 0;                        // verification passes done
   volatile bool startReq = false;
-  float u1 = 60;                                    // test duty % (step 1); step 2 uses half of it
+  float u1 = 60;                                    // test duty % (levels: 100 %, 75 %, 50 % of it)
   uint8_t style = 1;                                // 0 smooth, 1 balanced, 2 fast
+  float cpr = 1431, filtS = 0.03f;                  // counts/rev, speed-filter time constant [s]
   // results
-  float K = 0, tau = 0, theta = 0, u0 = 0, kp = 0, ki = 0, minPwm = 0;
+  float K = 0, tau = 0, theta = 0, u0 = 0, kp = 0, ki = 0, minPwm = 0, overshoot = 0;
   // internals
-  float buf[N];
+  float pos[N + 1];                                 // shaft position [rev] since the start of a step
   int n = 0;
-  float t = 0, stillT = 0, kss1 = 0, u2 = 0;
-  bool retried = false;
+  float t = 0, stillT = 0;
+  int32_t c0 = 0;
+  float lvlU[3] = {0, 0, 0}, lvlS[3] = {0, 0, 0};   // duty [%] and settled speed [RPM] of the 3 levels
+  float vLow = 0, vHigh = 0, vT = 0, vPeak = 0, vInteg = 0, vF = 0;
+  uint8_t vSub = 0;
 
-  bool running() const { return state >= SETTLE && state <= STEP2; }
-  void begin() { state = SETTLE; err = E_NONE; n = 0; t = 0; stillT = 0; retried = false; }
-  void fail(uint8_t e) { state = FAILED; err = e; }
+  bool running() const { return phase >= SETTLE && phase <= VERIFY; }
+  void begin(float cpr_, float filtS_) {
+    phase = SETTLE; err = E_NONE; pass = 0; n = 0; t = 0; stillT = 0; overshoot = 0;
+    cpr = cpr_; filtS = filtS_;
+  }
+  void fail(uint8_t e) { phase = FAILED; err = e; }
   void abort() { if (running()) fail(E_ABORT); }
 
-  static float meanRange(const float* b, int from, int cnt) {
-    float s = 0;
-    for (int i = 0; i < cnt; i++) s += b[from + i];
-    return s / cnt;
+  void startStep(uint8_t ph, int32_t counts) { phase = ph; n = 0; t = 0; c0 = counts; pos[0] = 0; }
+  float levelDuty() const { return phase == STEP_A ? u1 : (phase == LEVEL_B ? 0.75f * u1 : 0.5f * u1); }
+
+  // speeds [rev/s] of the last 0.5 s (s1) and of the 0.5 s before (s0)
+  bool windows(float h, float& s1, float& s0) const {
+    if (n < 2 * WIN) return false;
+    s1 = (pos[n] - pos[n - WIN]) / (WIN * h);
+    s0 = (pos[n - WIN] - pos[n - 2 * WIN]) / (WIN * h);
+    return true;
   }
-  // first time the response crosses `level` (linear interpolation), -1 if never
-  static float crossTime(const float* b, int cnt, float level, float dt) {
-    for (int k = 0; k < cnt; k++) {
-      if (b[k] >= level) {
-        float prev = k ? b[k - 1] : 0.0f;
-        float frac = (b[k] > prev) ? (level - prev) / (b[k] - prev) : 1.0f;
-        return (k + frac) * dt;
+  // steady = both windows agree within 0.5 % (+0.15 RPM of encoder resolution)
+  bool isSteady(float h, float& s1, float& s0) const {
+    return windows(h, s1, s0) && fabsf(s1 - s0) <= 0.005f * fabsf(s1) + 0.15f / 60.0f;
+  }
+  // remove the small drift that is left in the last window (exponential approach, time constant tau)
+  float extrapolate(float s1, float s0, float h) const {
+    float r = expf(-(WIN * h) / tau);
+    return s1 + (s1 - s0) * r / (1.0f - r);
+  }
+
+  // Moment matching on the exact position data: area gives (delay+tau), 1st moment gives tau
+  bool fitDynamics(float spd, float h) {
+    double T = t, p = pos[n], I = 0;
+    for (int k = 0; k < n; k++) I += 0.5 * ((double)pos[k] + (double)pos[k + 1]) * h;
+    double A0 = (double)spd * T - p;                          // integral of (Kss - y)
+    double M1 = (double)spd * T * T * 0.5 - T * p + I;        // integral of t*(Kss - y)
+    double L = A0 / spd;
+    double tau2 = 2.0 * M1 / spd - L * L;
+    if (!(L > 0) || !(tau2 > 0)) return false;
+    double ta = sqrt(tau2), th = L - ta;
+    if (th < 0.5 * h) { th = 0.5 * h; ta = L - th; if (ta <= 0) return false; }
+    tau = (float)ta; theta = (float)th;
+    return true;
+  }
+
+  // least-squares line  speed = K * (duty - u0)  through the settled levels
+  bool fitStatic() {
+    float xs[3], ys[3]; int m = 0;
+    for (int k = 0; k < 3; k++) if (lvlS[k] >= 3.0f) { xs[m] = lvlU[k]; ys[m] = lvlS[k]; m++; }
+    if (m < 2) return false;
+    float mx = 0, my = 0;
+    for (int k = 0; k < m; k++) { mx += xs[k]; my += ys[k]; }
+    mx /= m; my /= m;
+    float sxx = 0, sxy = 0;
+    for (int k = 0; k < m; k++) { sxx += (xs[k] - mx) * (xs[k] - mx); sxy += (xs[k] - mx) * (ys[k] - my); }
+    if (sxx <= 0) return false;
+    float slope = sxy / sxx;
+    if (slope <= 0) return false;
+    u0 = fminf(fmaxf(mx - my / slope, 0.0f), 60.0f);
+    K = slope;
+    minPwm = 0.9f * u0;                             // a little below the real deadband
+    return true;
+  }
+
+  // SIMC / lambda tuning for PI. The speed-filter lag and the sampling delay are added to the plant delay.
+  void computeGains() {
+    static const float F[3] = {1.5f, 0.6f, 0.3f};   // closed-loop time = F * tau ...
+    static const float G[3] = {3.0f, 2.0f, 1.0f};   // ... but never faster than G * effective delay
+    float h = CONTROL_PERIOD_MS * 1e-3f;
+    float thEff = theta + filtS + h;
+    int s = style > 2 ? 2 : style;
+    float lam = fmaxf(F[s] * tau, G[s] * thEff);
+    float Ka = K * (100.0f - minPwm) / 100.0f;      // gain as seen by the PID (after the min-PWM mapping)
+    kp = tau / (Ka * (lam + thEff));
+    float Ti = fminf(tau, 4.0f * (lam + thEff));
+    ki = kp / Ti;
+  }
+
+  float verifyPhase(float rpm, float dt) {
+    vT += dt;
+    float sp = (vSub == 0) ? vLow : vHigh;
+    float e = sp - rpm;
+    float unsat = kp * e + vInteg;
+    bool sat = (unsat > 100.0f && e > 0) || (unsat < 0.0f && e < 0);
+    if (!sat) vInteg += ki * e * dt;
+    vInteg = fminf(fmaxf(vInteg, 0.0f), 100.0f);
+    float out = fminf(fmaxf(kp * e + vInteg, 0.0f), 100.0f);
+    float duty = out > 0.05f ? minPwm + (100.0f - minPwm) * out / 100.0f : 0.0f;
+    if (vSub == 0) {                                // going back to the low level (re-tests only)
+      if (vT >= 2.0f) { vSub = 1; vT = 0; vPeak = 0; vF = rpm; }
+    } else {
+      vF += (rpm - vF) * dt / (0.1f + dt);          // 0.1 s smoothing so measurement noise is not mistaken for overshoot
+      if (vF > vPeak) vPeak = vF;
+      if (vT >= 3.0f) {
+        float os = (vPeak - vHigh) / (vHigh - vLow);
+        if (os < 0) os = 0;
+        overshoot = os * 100.0f;
+        if (os > 0.08f && pass < 2) {               // too much overshoot -> soften and test again
+          bool big = os > 0.4f;
+          kp *= big ? 0.5f : 0.8f;
+          ki *= big ? 0.3f : 0.6f;
+          pass++; vSub = 0; vT = 0;
+        } else { phase = DONE; return 0; }
       }
     }
-    return -1;
-  }
-  // true when the last 0.5 s average equals the 0.5 s before (within ~1 %)
-  bool isSteady(float& mean) const {
-    if (n < 50) return false;
-    float m1 = meanRange(buf, n - 25, 25), m0 = meanRange(buf, n - 50, 25);
-    mean = m1;
-    return fabsf(m1 - m0) <= 0.01f * fabsf(m1) + 0.5f;
+    return duty;
   }
 
-  // call every control cycle; returns the raw duty % to apply (no min-PWM compensation)
-  float update(float rpm, float dt) {
+  float stepPhase(float rpm, int32_t counts) {
+    float u = levelDuty();
+    if (n < N) { n++; pos[n] = (float)(counts - c0) / cpr; }
+    float h = t / n, s1 = 0, s0 = 0;
+    if (!isSteady(h, s1, s0)) {
+      if (n < N) return u;                          // keep waiting
+      if (!windows(h, s1, s0) || fabsf(s1 - s0) > 0.05f * fabsf(s1) + 0.5f / 60.0f) { fail(E_NOSETTLE); return 0; }
+    }                                               // (8 s timeout: accepted only if nearly settled)
+    float spd = s1;
+    if (phase != STEP_A) spd = extrapolate(s1, s0, h);        // tau is known from step A
+    float rpmNow = spd * 60.0f;
+    int idx = (int)phase - STEP_A;
+    lvlU[idx] = u; lvlS[idx] = rpmNow;
+    if (phase == STEP_A) {
+      if (rpmNow < -3.0f) { fail(E_NEG); return 0; }
+      if (rpmNow < 3.0f)  { fail(E_NOMOVE); return 0; }
+      if (!fitDynamics(spd, h)) { fail(E_FIT); return 0; }
+      if (n < N && t < 6.0f * tau + theta) return u;               // observe at least 6 time constants
+      spd = extrapolate(s1, s0, h);                                 // refine: remove the last drift, fit again
+      if (!fitDynamics(spd, h)) { fail(E_FIT); return 0; }
+      lvlS[0] = spd * 60.0f;
+      startStep(LEVEL_B, counts);
+      return 0.75f * u1;
+    }
+    if (phase == LEVEL_B) { startStep(LEVEL_C, counts); return 0.5f * u1; }
+    // LEVEL_C finished -> static fit, gains, then closed-loop verification
+    if (!fitStatic()) { fail(E_DEADBAND); return 0; }
+    computeGains();
+    vLow = lvlS[2] >= 3.0f ? lvlS[2] : 0.0f;
+    vHigh = 0.8f * lvlS[0];
+    if (vHigh - vLow < 10.0f) vHigh = 0.95f * lvlS[0];
+    if (vHigh - vLow < 5.0f) { phase = DONE; return 0; }          // not enough range to verify
+    float a = (0.5f * u1 - minPwm) * 100.0f / (100.0f - minPwm);  // bumpless start of the integrator
+    vInteg = fminf(fmaxf(a, 0.0f), 100.0f);
+    vSub = 1; vT = 0; vPeak = 0; pass = 0; vF = rpm;
+    phase = VERIFY;
+    return 0.5f * u1;
+  }
+
+  // Call every control cycle. rpm = filtered speed, counts = raw encoder counts (direction already applied).
+  // Returns the raw duty % to apply (no min-PWM compensation).
+  float update(float rpm, int32_t counts, float dt) {
     t += dt;
-    if (state == SETTLE) {                          // wait until the motor stands still
-      if (fabsf(rpm) < 2.0f) stillT += dt; else stillT = 0;
-      if (stillT >= 0.3f || t > 4.0f) { state = STEP1; n = 0; t = 0; return u1; }
-      return 0;
+    switch (phase) {
+      case SETTLE:                                  // wait until the motor stands still
+        if (fabsf(rpm) < 2.0f) stillT += dt; else stillT = 0;
+        if (stillT >= 0.3f || t > 4.0f) { startStep(STEP_A, counts); return u1; }
+        return 0;
+      case STEP_A: case LEVEL_B: case LEVEL_C: return stepPhase(rpm, counts);
+      case VERIFY: return verifyPhase(rpm, dt);
     }
-    if (state != STEP1 && state != STEP2) return 0;
-
-    float uNow = (state == STEP1) ? u1 : u2;
-    if (n < N) buf[n++] = rpm;
-    float mean = 0;
-    bool steady = isSteady(mean);
-    if (!steady) {
-      if (n < N) return uNow;                       // keep waiting
-      float m1 = meanRange(buf, N - 25, 25), m0 = meanRange(buf, N - 50, 25);
-      mean = m1;                                    // timeout: accept only if nearly settled
-      if (fabsf(m1 - m0) > 0.05f * fabsf(m1) + 0.5f) { fail(E_NOSETTLE); return 0; }
-    }
-
-    if (state == STEP1) {
-      kss1 = mean;
-      if (kss1 < -3.0f) { fail(E_NEG); return 0; }
-      if (kss1 < 3.0f)  { fail(E_NOMOVE); return 0; }
-      float t28 = crossTime(buf, n, 0.283f * kss1, dt);
-      float t63 = crossTime(buf, n, 0.632f * kss1, dt);
-      if (t28 < 0 || t63 <= t28) { fail(E_FIT); return 0; }
-      tau = 1.5f * (t63 - t28);                     // two-point (28.3 % / 63.2 %) FOPDT fit
-      theta = t63 - tau;
-      if (tau < 2 * dt) tau = 2 * dt;
-      if (theta < dt) theta = dt;
-      state = STEP2; n = 0; t = 0; u2 = 0.5f * u1;
-      return u2;
-    }
-
-    // ---- STEP2 finished: deadband + gain, then compute PI ----
-    float kss2 = mean;
-    if (kss2 < 3.0f && !retried) {                  // stalled inside the deadband -> try a higher duty
-      retried = true; u2 = 0.75f * u1; n = 0; t = 0;
-      return u2;
-    }
-    float slope = (kss1 - kss2) / (u1 - u2);        // RPM per % duty
-    if (kss2 < 3.0f || slope <= 0) { fail(E_DEADBAND); return 0; }   // test duty too close to the deadband
-    u0 = u1 - kss1 / slope;
-    u0 = fminf(fmaxf(u0, 0.0f), 60.0f);
-    K = slope;
-    minPwm = 0.9f * u0;                             // slightly below the real deadband
-    float Ka = K * (100.0f - minPwm) / 100.0f;      // gain seen by the PID (after min-PWM mapping)
-    static const float F[3] = {1.5f, 0.6f, 0.3f};   // closed-loop time = F * tau ...
-    static const float G[3] = {3.0f, 2.0f, 1.5f};   // ... but never faster than G * delay
-    int s = style > 2 ? 2 : style;
-    float lam = fmaxf(F[s] * tau, G[s] * theta);
-    kp = tau / (Ka * (lam + theta));                // IMC / lambda tuning for PI
-    ki = kp / tau;
-    state = DONE;
     return 0;
   }
 };
@@ -188,14 +274,14 @@ struct AutoTuner {
 
 struct Motor {
   // ---- tunable parameters ----
-  float kp = 0.5f, ki = 2.0f, kd = 0.0f, kf = 0.0f;  // PID + feed-forward (% per RPM)
+  float kp = 0.25f, ki = 2.0f, kd = 0.0f, kf = 0.0f; // PID + feed-forward (% per RPM)
   float sp = 0;                                      // setpoint RPM
   float manualPwm = 0;                               // % for manual mode
   float outLimit = 100;                              // max |output| %
   float minPwm = 0;                                  // % needed to just start the motor (deadband)
-  float filt = 0.3f;                                 // speed filter 0.01..1 (1 = no filter)
-  float ppr = 7;                                     // encoder pulses per channel per MOTOR rev
-  float gear = 51.1f;                                // gearbox ratio. Measured: 28619 counts / 20 turns = 1431 counts/rev = 7*4*51.1
+  float filtMs = 30;                                 // speed filter time constant [ms], 0 = off
+  float cpr = 1431;                                  // encoder counts (x4) per OUTPUT-shaft revolution
+  float ramp = 0;                                    // setpoint ramp [RPM/s], 0 = off
   uint8_t mode = 0;                                  // 0 = off, 1 = PID speed, 2 = manual PWM, 3 = auto-tune running
   bool invMotor = false;                             // flip motor direction
   bool invEnc = false;                               // flip encoder direction
@@ -203,8 +289,8 @@ struct Motor {
   float wType = 1, wLo = 0, wHi = 100, wPer = 4;     // 1 square 2 sine 3 triangle 4 sawtooth 5 chirp 6 random 7 staircase
   bool waveOn = false; float waveT = 0, waveRand = 0; int waveBucket = -1;
   // ---- state ----
-  float rpm = 0, out = 0, integ = 0, prevRpm = 0, err = 0;
-  int32_t lastCount = 0;
+  float rpm = 0, out = 0, integ = 0, prevRpm = 0, err = 0, spCmd = 0, dTerm = 0, cps = 0;
+  int32_t refCount = 0; uint32_t refUs = 0; int8_t lastDir = 0;   // speed measurement reference
   AutoTuner at;
 };
 Motor M[2];
@@ -219,9 +305,9 @@ const Field FIELDS[] = {
   {"manualPwm", &Motor::manualPwm,-100,    100,   false},
   {"outLimit",  &Motor::outLimit,  0,      100,   true},
   {"minPwm",    &Motor::minPwm,    0,      80,    true},
-  {"filt",      &Motor::filt,      0.01f,  1,     true},
-  {"ppr",       &Motor::ppr,       0.1f,   10000, true},
-  {"gear",      &Motor::gear,      0.1f,   10000, true},
+  {"filtMs",    &Motor::filtMs,    0,      500,   true},
+  {"cpr",       &Motor::cpr,       1,      1000000, true},
+  {"ramp",      &Motor::ramp,      0,      100000,true},
   {"wType",     &Motor::wType,     1,      7,     false},
   {"wLo",       &Motor::wLo,      -20000,  20000, false},
   {"wHi",       &Motor::wHi,      -20000,  20000, false},
@@ -229,17 +315,23 @@ const Field FIELDS[] = {
 };
 const int NFIELDS = sizeof(FIELDS) / sizeof(FIELDS[0]);
 
-// ---- encoders (interrupt, x4 quadrature decoding) ----
-volatile int32_t encCount[2] = {0, 0};
-volatile uint8_t encPrev[2]  = {0, 0};
+// ---- encoders (interrupt, x4 quadrature decoding, every edge is time-stamped) ----
+volatile int32_t  encCount[2]  = {0, 0};
+volatile uint32_t encEdgeUs[2] = {0, 0};             // time of the last counted edge [us]
+volatile uint8_t  encPrev[2]   = {0, 0};
 int32_t zeroOff[2] = {0, 0};
 DRAM_ATTR static const int8_t QEM[16] = {0,-1,1,0, 1,0,0,-1, -1,0,0,1, 0,1,-1,0};
+portMUX_TYPE encMux = portMUX_INITIALIZER_UNLOCKED;
 
 void IRAM_ATTR encISR(void* arg) {
   int i = (int)(intptr_t)arg;
   uint32_t in = REG_READ(GPIO_IN_REG);                  // pins < 32
   uint8_t s = (((in >> PIN_ENC_A[i]) & 1) << 1) | ((in >> PIN_ENC_B[i]) & 1);
-  encCount[i] += QEM[(encPrev[i] << 2) | s];
+  int8_t d = QEM[(encPrev[i] << 2) | s];
+  if (d) {
+    encCount[i] = encCount[i] + d;
+    encEdgeUs[i] = (uint32_t)esp_timer_get_time();
+  }
   encPrev[i] = s;
 }
 
@@ -330,12 +422,20 @@ float waveValue(int i, float dt) {           // takes the motor INDEX (Arduino a
 void controlTask(void*) {
   TickType_t last = xTaskGetTickCount();
   uint32_t lastUs = micros();
+  uint8_t logCnt = 0;
+  const float dtNom = CONTROL_PERIOD_MS * 1e-3f;
+  for (int i = 0; i < 2; i++) {                        // reference point for the speed measurement
+    portENTER_CRITICAL(&encMux);
+    M[i].refCount = encCount[i];
+    M[i].refUs = encEdgeUs[i];
+    portEXIT_CRITICAL(&encMux);
+  }
   for (;;) {
     vTaskDelayUntil(&last, pdMS_TO_TICKS(CONTROL_PERIOD_MS));
-    uint32_t nowUs = micros();
-    float dt = (nowUs - lastUs) * 1e-6f;
-    lastUs = nowUs;
-    if (dt <= 0) dt = CONTROL_PERIOD_MS * 1e-3f;
+    uint32_t nowMicros = micros();
+    float dt = (nowMicros - lastUs) * 1e-6f;
+    lastUs = nowMicros;
+    if (dt < 0.5f * dtNom || dt > 4.0f * dtNom) dt = dtNom;   // guard against scheduling hiccups
 
     // safety: web page gone -> stop
     if (WATCHDOG_MS > 0 && (millis() - lastClientMs) > WATCHDOG_MS) {
@@ -347,60 +447,90 @@ void controlTask(void*) {
     for (int i = 0; i < 2; i++) {
       Motor& m = M[i];
 
-      // --- speed measurement ---
-      int32_t c = encCount[i];
-      int32_t dc = c - m.lastCount;
-      m.lastCount = c;
-      float cpr = m.ppr * 4.0f * m.gear;               // counts per output-shaft revolution
-      float raw = ((float)dc / dt) / cpr * 60.0f;      // RPM
+      // ---- speed measurement: counts between the last two edges / time between them ----
+      int32_t c; uint32_t tEdge, nowUs;
+      portENTER_CRITICAL(&encMux);
+      c = encCount[i]; tEdge = encEdgeUs[i]; nowUs = (uint32_t)esp_timer_get_time();
+      portEXIT_CRITICAL(&encMux);
+      int32_t dc = c - m.refCount;
+      if (dc != 0) {
+        uint32_t dtUs = tEdge - m.refUs;
+        int8_t dir = dc > 0 ? 1 : -1;
+        // a single count that goes back the other way right after the last one = shaft jitter at standstill
+        bool jitter = (dc == 1 || dc == -1) && dir != m.lastDir && dtUs < 50000;
+        m.lastDir = dir;
+        if (!jitter && dtUs > 0) m.cps = (float)dc * 1e6f / (float)dtUs;
+        m.refCount = c; m.refUs = tEdge;
+      }
+      float bound = 1e6f / ((float)(nowUs - m.refUs) + 1.0f);   // no edge lately -> speed cannot be higher than this
+      if (fabsf(m.cps) > bound) m.cps = (m.cps > 0) ? bound : -bound;
+      float raw = m.cps / m.cpr * 60.0f;                        // RPM
       if (m.invEnc) raw = -raw;
-      m.rpm += m.filt * (raw - m.rpm);
+      float tf = m.filtMs * 1e-3f;
+      m.rpm += (dt / (tf + dt)) * (raw - m.rpm);
+      int32_t cs = m.invEnc ? -c : c;                           // counts with the direction applied
 
-      // --- auto-tune start / abort handling ---
-      if (m.at.startReq) { m.at.startReq = false; m.at.begin(); m.mode = 3; m.integ = 0; }
-      if (m.mode != 3 && m.at.running()) m.at.abort();   // STOP pressed, mode changed or watchdog
-      if (m.mode != 1) m.waveOn = false;                 // waves only run in PID mode
+      // ---- auto-tune start / abort handling ----
+      if (m.at.startReq) { m.at.startReq = false; m.at.begin(m.cpr, tf); m.mode = 3; m.integ = 0; }
+      if (m.mode != 3 && m.at.running()) m.at.abort();          // STOP pressed, mode changed or watchdog
+      if (m.mode != 1) m.waveOn = false;                        // waves only run in PID mode
 
-      // --- controller ---
+      // ---- controller ----
       float out = 0;
       bool useMin = true;
       float lim = m.outLimit;
-      if (m.mode == 3) {                               // auto-tune: raw duty, no limits
-        if (m.at.running()) { out = m.at.update(m.rpm, dt); useMin = false; }
-        if (!m.at.running()) {                         // finished or failed -> motor off
-          if (m.at.state == AutoTuner::DONE) {
+      if (m.mode != 1) m.spCmd = m.rpm;                         // bumpless start of PID mode
+      if (m.mode == 3) {                                        // auto-tune: raw duty, no limits
+        if (m.at.running()) { out = m.at.update(m.rpm, cs, dt); useMin = false; }
+        if (!m.at.running()) {                                  // finished or failed -> motor off
+          if (m.at.phase == AutoTuner::DONE) {
             m.kp = m.at.kp; m.ki = m.at.ki; m.kd = 0; m.kf = 0; m.minPwm = m.at.minPwm;
           }
           m.mode = 0; out = 0; useMin = true;
         }
-        m.integ = 0;
+        m.integ = 0; m.dTerm = 0;
       } else if (m.mode == 1) {
-        if (m.waveOn) m.sp = waveValue(i, dt);
-        float err = m.sp - m.rpm;
+        float target = m.sp;
+        if (m.waveOn) { target = waveValue(i, dt); m.sp = target; }
+        if (m.ramp > 0.0f) {                                    // optional setpoint ramp
+          float st = m.ramp * dt;
+          m.spCmd += constrain(target - m.spCmd, -st, st);
+        } else m.spCmd = target;
+        float err = m.spCmd - m.rpm;
         m.err = err;
-        m.integ += m.ki * err * dt;
-        m.integ = constrain(m.integ, -lim, lim);       // anti-windup
-        float d = -m.kd * (m.rpm - m.prevRpm) / dt;    // derivative on measurement
-        out = m.kf * m.sp + m.kp * err + m.integ + d;
-        out = constrain(out, -lim, lim);
+        if (fabsf(m.spCmd) < 0.5f && fabsf(m.rpm) < 2.0f) {     // standing still at zero: stay quiet
+          out = 0; m.integ = 0; m.dTerm = 0;
+        } else {
+          float dRaw = -m.kd * (m.rpm - m.prevRpm) / dt;        // derivative on measurement, low-pass filtered
+          m.dTerm += (dRaw - m.dTerm) * (dt / (0.02f + dt));
+          float ff = m.kf * m.spCmd;
+          float unsat = ff + m.kp * err + m.integ + m.dTerm;
+          bool sat = (unsat > lim && err > 0) || (unsat < -lim && err < 0);
+          if (!sat) m.integ += m.ki * err * dt;                 // anti-windup: no integrating while saturated
+          m.integ = constrain(m.integ, -lim, lim);
+          out = constrain(ff + m.kp * err + m.integ + m.dTerm, -lim, lim);
+        }
       } else if (m.mode == 2) {
         out = constrain(m.manualPwm, -lim, lim);
-        m.integ = 0;
+        m.integ = 0; m.dTerm = 0;
       } else {
-        m.integ = 0;
+        m.integ = 0; m.dTerm = 0;
       }
       m.prevRpm = m.rpm;
       m.out = out;
       applyMotor(i, out, useMin);
 
       s.rpm[i] = m.rpm;
-      s.sp[i]  = (m.mode == 1) ? m.sp : 0;
+      s.sp[i]  = (m.mode == 1) ? m.spCmd : 0;
       s.out[i] = out;
     }
-    portENTER_CRITICAL(&mux);
-    ring[seqHead % RING] = s;
-    seqHead = seqHead + 1;
-    portEXIT_CRITICAL(&mux);
+    if (++logCnt >= LOG_DIV) {
+      logCnt = 0;
+      portENTER_CRITICAL(&mux);
+      ring[seqHead % RING] = s;
+      seqHead = seqHead + 1;
+      portEXIT_CRITICAL(&mux);
+    }
   }
 }
 
@@ -513,10 +643,10 @@ input.el{position:relative;z-index:1;touch-action:none;background:transparent;ma
 const $=id=>document.getElementById(id);
 const C=['#4ea1ff','#3fb950'];
 const PID=[['kp','Kp',0.01],['ki','Ki',0.01],['kd','Kd',0.001],['kf','Kf (feed-fwd)',0.01]];
-const SET=[['filt','Speed filter 0.01-1',0.05],['outLimit','Output limit %',1],['minPwm','Min PWM % (deadband)',1],['ppr','Encoder PPR (per channel)',1],['gear','Gear ratio',1]];
+const SET=[['cpr','Counts per revolution',1],['filtMs','Speed filter (ms)',5],['ramp','Setpoint ramp RPM/s (0=off)',10],['outLimit','Output limit %',1],['minPwm','Min PWM % (deadband)',1]];
 const hist=[[],[]];
 let since=0,paused=false,winMs=10000,busy=false,wasOnline=false;
-const waveRun=[false,false],waveT0=[0,0];
+const waveRun=[false,false],waveT0=[0,0],lastCnt=[0,0];
 
 function card(i){
   return `<section class="card">
@@ -547,7 +677,7 @@ function card(i){
     <input type="number" id="atpwm${i}" value="60" min="30" max="100" step="5" style="width:70px" title="Test PWM %">
     <select id="atstyle${i}" style="width:auto"><option value="0">Smooth</option><option value="1" selected>Balanced</option><option value="2">Fast</option></select>
     <button id="atb${i}" onclick="atStart(${i})">Start</button></div>
-  <div class="mut" id="atmsg${i}" style="font-size:12px">Spins the motor for up to ~20 s at the test PWM % (use 50-70). Keep it free to spin.</div>
+  <div class="mut" id="atmsg${i}" style="font-size:12px">Runs the motor for about 10-25 s at the test PWM % (use 50-70): measures gain, delay and deadband, then verifies with a closed-loop test. Keep it free to spin.</div>
   <details><summary>Wave test (automatic setpoint)</summary>
     <div class="grid2">
       <div><label>Wave</label><select id="wType${i}" onchange="send(${i},'wType',this.value)"><option value="1">Square</option><option value="2">Sine</option><option value="3">Triangle</option><option value="4">Sawtooth</option><option value="5">Chirp (sweep)</option><option value="6">Random steps</option><option value="7">Staircase</option></select></div>
@@ -560,6 +690,8 @@ function card(i){
   </details>
   <details><summary>Motor / encoder settings</summary>
     <div class="grid2">${SET.map(f=>`<div><label>${f[1]}</label><input type="number" id="${f[0]}${i}" step="${f[2]}" onchange="send(${i},'${f[0]}',this.value)"></div>`).join('')}</div>
+    <div class="row" style="flex-wrap:wrap;margin-top:10px"><label style="width:auto">Calibrate counts/rev:</label> turns <input type="number" id="calN${i}" value="10" min="1" style="width:70px"> <button onclick="cprCalc(${i})">Calculate from counts</button></div>
+    <div class="mut" style="font-size:11px">1) Press "Zero encoders" at the top. 2) Turn the motor OUTPUT shaft exactly N full turns by hand (mark it). 3) Press Calculate. More turns = more accurate.</div>
     <div class="chk"><input type="checkbox" id="invMotor${i}" onchange="send(${i},'invMotor',this.checked?1:0)"><label for="invMotor${i}">Invert motor direction</label></div>
     <div class="chk"><input type="checkbox" id="invEnc${i}" onchange="send(${i},'invEnc',this.checked?1:0)"><label for="invEnc${i}">Invert encoder direction</label></div>
     <div class="mut" style="margin-top:6px">Tip: in Manual mode a positive % should give a positive RPM. If not, tick "Invert encoder".</div>
@@ -618,8 +750,8 @@ function elastic(i,k,step,prec){
   window.addEventListener('pointerup',up);window.addEventListener('pointercancel',up);
 }
 const atTimer=[null,null];
-const AT_PH=['','Settling...','Step 1/2: measuring response...','Step 2/2: measuring deadband...'];
-const AT_ERR={1:'Failed: motor did not move. Check wiring, encoder, PPR/gear, or raise the test PWM.',2:'Failed: speed was negative. Tick "Invert encoder" and retry.',3:'Failed: speed never settled. Check the encoder or try a higher test PWM.',4:'Failed: could not fit the response. Retry.',5:'Cancelled.',6:'Failed: test PWM is too close to the motor deadband. Raise the test PWM (e.g. 60-80).'};
+const AT_PH={1:'Settling...',2:'Step 1/3: measuring the speed response...',3:'Step 2/3: 75 % level...',4:'Step 3/3: 50 % level...',5:'Verifying the new gains with a closed-loop step...'};
+const AT_ERR={1:'Failed: motor did not move. Check wiring and encoder, or raise the test PWM.',2:'Failed: speed was negative. Tick "Invert encoder" and retry.',3:'Failed: speed never settled. Check the encoder or try a higher test PWM.',4:'Failed: could not analyse the response. Retry.',5:'Cancelled.',6:'Failed: test PWM is too close to the motor deadband. Raise the test PWM (e.g. 60-80).'};
 function atStart(i){
   if(atTimer[i]){send(i,'mode',0);return;}
   sqStop(i);
@@ -630,13 +762,18 @@ function atStart(i){
 async function atPoll(i){
   try{
     const d=await (await fetch('/api/tune?m='+i,{cache:'no-store'})).json();
-    if(d.st>=1&&d.st<=3){$('atmsg'+i).textContent=AT_PH[d.st];return;}
+    if(d.st===1){$('atmsg'+i).textContent=(AT_PH[d.ph]||'Working...')+(d.pass>0?` (re-test ${d.pass}: gains were softened)`:'');return;}
     clearInterval(atTimer[i]);atTimer[i]=null;$('atb'+i).textContent='Start';
     if(d.st===4){
-      $('atmsg'+i).textContent=`Done. Plant: gain ${d.K.toFixed(2)} RPM/%, time constant ${(d.tau*1000).toFixed(0)} ms, delay ${(d.theta*1000).toFixed(0)} ms, deadband ${d.u0.toFixed(1)} %. Applied: Kp ${d.kp.toFixed(3)}, Ki ${d.ki.toFixed(3)}, Kd 0, Kf 0, Min PWM ${d.minPwm.toFixed(1)}. Verify with the square-wave test, then Save to flash.`;
+      $('atmsg'+i).textContent=`Done. Motor: gain ${d.K.toFixed(2)} RPM/%, time constant ${(d.tau*1000).toFixed(0)} ms, delay ${(d.theta*1000).toFixed(0)} ms, deadband ${d.u0.toFixed(1)} %. Applied: Kp ${d.kp.toFixed(3)}, Ki ${d.ki.toFixed(3)}, Kd 0, Kf 0, Min PWM ${d.minPwm.toFixed(1)}. Verified step overshoot: ${d.os.toFixed(1)} %. Press Save to flash to keep it.`;
     }else $('atmsg'+i).textContent=AT_ERR[d.err]||'Auto-tune stopped.';
     loadParams();
   }catch(e){}
+}
+function cprCalc(i){
+  const n=+$('calN'+i).value,c=Math.abs(lastCnt[i]);
+  if(!(n>0)||c<50){toast('Press Zero encoders, then turn the shaft N turns first');return;}
+  const v=(c/n).toFixed(2);$('cpr'+i).value=v;send(i,'cpr',v);toast('Counts per revolution = '+v+'  (press Save to flash)');
 }
 function stopAll(){sqStop(0);sqStop(1);fetch('/api/stop',{cache:'no-store'}).then(()=>{showMode(0,0);showMode(1,0);toast('Stopped');}).catch(()=>{});}
 function act(u){fetch(u,{cache:'no-store'}).then(r=>r.text()).then(toast).catch(()=>toast('Failed'));}
@@ -669,7 +806,7 @@ async function poll(){
       if(hist[i].length>6500)hist[i].splice(0,hist[i].length-6000);
       const a=hist[i],p=a[a.length-1];
       if(p){$('lsp'+i).textContent=p.sp.toFixed(1);$('lrpm'+i).textContent=p.rpm.toFixed(1);$('lerr'+i).textContent=(p.sp-p.rpm).toFixed(1);$('lout'+i).textContent=p.out.toFixed(1);}
-      $('lcnt'+i).textContent=d.cnt[i];
+      $('lcnt'+i).textContent=d.cnt[i];lastCnt[i]=d.cnt[i];
       if(document.activeElement.tagName!=='BUTTON')showMode(i,d.md[i]);
       if(waveRun[i]&&d.md[i]!==1&&performance.now()-waveT0[i]>1500)sqStop(i);
     }
@@ -853,10 +990,16 @@ void handleTune() {
   int i = server.arg("m").toInt();
   if (i < 0 || i > 1) { server.send(400, "text/plain", "bad motor"); return; }
   Motor& m = M[i];
-  char buf[256];
+  int st = 1;                                          // 0 idle, 1 running, 4 done, 5 failed
+  if (!m.at.startReq) {
+    if (m.at.phase == AutoTuner::IDLE) st = 0;
+    else if (m.at.phase == AutoTuner::DONE) st = 4;
+    else if (m.at.phase == AutoTuner::FAILED) st = 5;
+  }
+  char buf[320];
   snprintf(buf, sizeof buf,
-           "{\"st\":%d,\"err\":%d,\"K\":%.4g,\"tau\":%.4g,\"theta\":%.4g,\"u0\":%.4g,\"kp\":%.4g,\"ki\":%.4g,\"minPwm\":%.4g}",
-           m.at.startReq ? 1 : (int)m.at.state, (int)m.at.err, m.at.K, m.at.tau, m.at.theta, m.at.u0, m.at.kp, m.at.ki, m.at.minPwm);
+           "{\"st\":%d,\"ph\":%d,\"pass\":%d,\"err\":%d,\"K\":%.4g,\"tau\":%.4g,\"theta\":%.4g,\"u0\":%.4g,\"kp\":%.4g,\"ki\":%.4g,\"minPwm\":%.4g,\"os\":%.3g}",
+           st, (int)m.at.phase, (int)m.at.pass, (int)m.at.err, m.at.K, m.at.tau, m.at.theta, m.at.u0, m.at.kp, m.at.ki, m.at.minPwm, m.at.overshoot);
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", buf);
 }
